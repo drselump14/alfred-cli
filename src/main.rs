@@ -168,7 +168,9 @@ fn run(cli: Cli) -> Result<()> {
                 .filter(|w| !(enabled && w.disabled) && !(disabled && !w.disabled))
                 .filter(|w| {
                     f.as_ref().is_none_or(|f| {
-                        w.name.to_lowercase().contains(f) || w.bundleid.to_lowercase().contains(f)
+                        w.name.to_lowercase().contains(f)
+                            || w.bundleid.to_lowercase().contains(f)
+                            || w.uid.to_lowercase().contains(f)
                     })
                 })
                 .collect();
@@ -303,12 +305,20 @@ fn run(cli: Cli) -> Result<()> {
             );
         }
         Cmd::Run { trigger, arg, workflow } => {
+            let all = load_all()?;
+            // `WF/TRIGGER` shorthand, unless WF matches nothing — then the whole string is a trigger id.
             let (wf_q, trig) = match (workflow, trigger.split_once('/')) {
                 (Some(w), _) => (Some(w), trigger.clone()),
-                (None, Some((w, t))) if !w.is_empty() && !t.is_empty() => (Some(w.to_string()), t.to_string()),
+                (None, Some((w, t)))
+                    if !w.is_empty()
+                        && !t.is_empty()
+                        && !all.iter().any(|x| x.triggers.iter().any(|tr| tr.id == trigger))
+                        && resolve(&all, w).is_ok() =>
+                {
+                    (Some(w.to_string()), t.to_string())
+                }
                 _ => (None, trigger.clone()),
             };
-            let all = load_all()?;
             let w = match wf_q {
                 Some(q) => {
                     let w = resolve(&all, &q)?;
@@ -404,7 +414,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Remove { workflow, yes } => {
             let all = load_all()?;
-            let w = resolve(&all, &workflow)?;
+            // Skipping the prompt demands an exact match so a substring can't trash the wrong workflow.
+            let w = if yes { workflow::resolve_exact(&all, &workflow)? } else { resolve(&all, &workflow)? };
             if !yes && !confirm(&format!("Move '{}' ({}) to Trash?", w.name, w.path.display()))? {
                 bail!("aborted");
             }
@@ -447,11 +458,11 @@ fn var(cmd: VarCmd) -> Result<()> {
         }
         VarCmd::Set { workflow, name, value, export } => {
             let w = resolve(&all, &workflow)?;
-            alfred::set_config(&name, &value, w.id(), export)?;
+            alfred::set_config(&name, &value, workflow::require_bundleid(w)?, export)?;
         }
         VarCmd::Unset { workflow, name } => {
             let w = resolve(&all, &workflow)?;
-            alfred::remove_config(&name, w.id())?;
+            alfred::remove_config(&name, workflow::require_bundleid(w)?)?;
         }
     }
     Ok(())

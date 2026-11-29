@@ -274,6 +274,29 @@ pub fn load_all() -> Result<Vec<Workflow>> {
     Ok(out)
 }
 
+/// Exact match only (uid, bundle id, or case-insensitive name) — for destructive ops.
+pub fn resolve_exact<'a>(all: &'a [Workflow], q: &str) -> Result<&'a Workflow> {
+    let ql = q.to_lowercase();
+    let hits: Vec<_> =
+        all.iter().filter(|w| w.uid == q || w.bundleid == q || w.name.to_lowercase() == ql).collect();
+    match hits.len() {
+        1 => Ok(hits[0]),
+        0 => bail!("no workflow named exactly '{q}' (use full name, bundle id or uid)"),
+        _ => {
+            let list: Vec<_> = hits.iter().map(|w| format!("  {} ({})", w.name, w.id())).collect();
+            bail!("'{q}' matches {} workflows exactly; use bundle id or uid:\n{}", hits.len(), list.join("\n"))
+        }
+    }
+}
+
+/// Bundle id required by Alfred's `set/remove configuration`.
+pub fn require_bundleid(w: &Workflow) -> Result<&str> {
+    if w.bundleid.is_empty() {
+        bail!("'{}' has no bundle id; set one in Alfred Preferences first", w.name);
+    }
+    Ok(&w.bundleid)
+}
+
 /// Resolve a user query to exactly one workflow: exact uid/bundleid/name, then unique substring.
 pub fn resolve<'a>(all: &'a [Workflow], q: &str) -> Result<&'a Workflow> {
     let ql = q.to_lowercase();
