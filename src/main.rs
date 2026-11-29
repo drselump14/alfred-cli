@@ -1,0 +1,590 @@
+mod alfred;
+mod workflow;
+
+use anyhow::{Context, Result, bail};
+use clap::{CommandFactory, Parser, Subcommand};
+use serde::Serialize;
+use std::io::{Read, Write};
+use std::process::Command;
+use workflow::{Workflow, load_all, resolve};
+
+#[derive(Parser)]
+#[command(name = "alf", version, about = "Run, list and manage Alfred workflows from the terminal")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List workflows
+    #[command(visible_alias = "ls")]
+    List {
+        /// Filter by name / bundle id substring
+        filter: Option<String>,
+        #[arg(long, conflicts_with = "disabled")]
+        enabled: bool,
+        #[arg(long)]
+        disabled: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show workflow details: keywords, hotkeys, external triggers, variables
+    Show {
+        workflow: String,
+        /// Print secret-looking variable values unmasked
+        #[arg(long)]
+        reveal: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List external triggers (runnable with `alf run`)
+    #[command(visible_alias = "t")]
+    Triggers {
+        /// Limit to one workflow
+        workflow: Option<String>,
+        /// Include disabled workflows
+        #[arg(short, long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List keywords across workflows
+    #[command(visible_alias = "kw")]
+    Keywords {
+        workflow: Option<String>,
+        #[arg(short, long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run an external trigger
+    #[command(visible_alias = "r")]
+    Run {
+        /// Trigger id, or `WORKFLOW/TRIGGER`
+        trigger: String,
+        /// Argument passed to the trigger; `-` reads stdin
+        arg: Option<String>,
+        /// Workflow (bundle id, uid or name); optional when trigger id is unique
+        #[arg(short, long)]
+        workflow: Option<String>,
+    },
+    /// Open Alfred with a query
+    #[command(visible_alias = "s")]
+    Search { query: Vec<String> },
+    /// Show Alfred's action panel for files, URLs or text
+    Action {
+        #[arg(required = true)]
+        items: Vec<String>,
+        #[arg(long = "type", value_parser = ["file", "url", "text"])]
+        as_type: Option<String>,
+    },
+    /// Open Alfred file navigation at a path
+    Browse { path: String },
+    /// Enable a workflow
+    Enable { workflow: String },
+    /// Disable a workflow
+    Disable { workflow: String },
+    /// Reload a workflow (after editing files on disk)
+    Reload { workflow: String },
+    /// Reveal a workflow in Alfred Preferences
+    Reveal {
+        workflow: String,
+        /// Open its configuration sheet
+        #[arg(long)]
+        config: bool,
+        /// Open its details sheet
+        #[arg(long)]
+        details: bool,
+    },
+    /// Print a workflow's folder path
+    Path { workflow: Option<String> },
+    /// Open a workflow's folder in Finder (or $EDITOR with --edit)
+    Open {
+        workflow: String,
+        #[arg(long)]
+        edit: bool,
+    },
+    /// Manage workflow variables / user configuration
+    #[command(subcommand)]
+    Var(VarCmd),
+    /// Install a .alfredworkflow file
+    Install { file: std::path::PathBuf },
+    /// Move a workflow to the Trash
+    Remove {
+        workflow: String,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Switch Alfred theme
+    Theme { name: String },
+    /// Generate shell completions
+    Completions { shell: clap_complete::Shell },
+}
+
+#[derive(Subcommand)]
+enum VarCmd {
+    /// List variables
+    #[command(visible_alias = "ls")]
+    List {
+        workflow: String,
+        #[arg(long)]
+        reveal: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print one variable's value
+    Get { workflow: String, name: String },
+    /// Set a variable (or user configuration value)
+    Set {
+        workflow: String,
+        name: String,
+        value: String,
+        /// Mark env variable as exportable
+        #[arg(long)]
+        export: bool,
+    },
+    /// Delete env variable / revert configuration to default
+    #[command(visible_alias = "rm")]
+    Unset { workflow: String, name: String },
+}
+
+fn main() {
+    // Die quietly on closed pipe (`alf ls | head`) instead of panicking in println!.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    if let Err(e) = run(Cli::parse()) {
+        eprintln!("alf: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.cmd {
+        Cmd::List { filter, enabled, disabled, json } => {
+            let all = load_all()?;
+            let f = filter.map(|f| f.to_lowercase());
+            let rows: Vec<&Workflow> = all
+                .iter()
+                .filter(|w| !(enabled && w.disabled) && !(disabled && !w.disabled))
+                .filter(|w| {
+                    f.as_ref().is_none_or(|f| {
+                        w.name.to_lowercase().contains(f) || w.bundleid.to_lowercase().contains(f)
+                    })
+                })
+                .collect();
+            if json {
+                return print_json(&rows);
+            }
+            table(
+                &["", "NAME", "BUNDLE ID", "KEYWORDS", "TRIGGERS"],
+                rows.iter()
+                    .map(|w| {
+                        vec![
+                            if w.disabled { "✗" } else { "✓" }.into(),
+                            w.name.clone(),
+                            w.id().into(),
+                            join(w.keywords.iter().map(|k| k.keyword.as_str()), 40),
+                            join(w.triggers.iter().map(|t| t.id.as_str()), 40),
+                        ]
+                    })
+                    .collect(),
+            );
+        }
+        Cmd::Show { workflow, reveal, json } => {
+            let all = load_all()?;
+            let w = resolve(&all, &workflow)?;
+            if json {
+                #[derive(Serialize)]
+                struct Full<'a> {
+                    #[serde(flatten)]
+                    w: &'a Workflow,
+                    variables: Vec<workflow::Var>,
+                }
+                return print_json(&Full { w, variables: masked(&w.vars, reveal) });
+            }
+            println!("{}  {}", w.name, if w.disabled { "(disabled)" } else { "" });
+            for (k, v) in [
+                ("bundle id", &w.bundleid),
+                ("uid", &w.uid),
+                ("version", &w.version),
+                ("author", &w.createdby),
+                ("about", &w.description),
+            ] {
+                if !v.is_empty() {
+                    println!("  {k:<10} {v}");
+                }
+            }
+            println!("  {:<10} {}", "path", w.path.display());
+            if !w.keywords.is_empty() {
+                println!("\nKeywords");
+                table(
+                    &["KEYWORD", "TYPE", "TITLE"],
+                    w.keywords.iter().map(|k| vec![k.keyword.clone(), k.kind.clone(), k.title.clone()]).collect(),
+                );
+            }
+            if !w.hotkeys.is_empty() {
+                println!("\nHotkeys");
+                table(&["KEYS", "TITLE"], w.hotkeys.iter().map(|h| vec![h.keys.clone(), h.title.clone()]).collect());
+            }
+            if !w.triggers.is_empty() {
+                println!("\nExternal triggers");
+                table(
+                    &["TRIGGER", "URL HANDLER"],
+                    w.triggers.iter().map(|t| vec![t.id.clone(), yn(t.url_handler)]).collect(),
+                );
+            }
+            if !w.vars.is_empty() {
+                println!("\nVariables");
+                var_table(&masked(&w.vars, reveal));
+            }
+        }
+        Cmd::Triggers { workflow, all: include_disabled, json } => {
+            let all = load_all()?;
+            let ws = scope(&all, workflow.as_deref(), include_disabled)?;
+            #[derive(Serialize)]
+            struct Row<'a> {
+                workflow: &'a str,
+                bundleid: &'a str,
+                trigger: &'a str,
+                disabled: bool,
+            }
+            let rows: Vec<Row> = ws
+                .iter()
+                .flat_map(|w| {
+                    w.triggers.iter().map(move |t| Row {
+                        workflow: &w.name,
+                        bundleid: w.id(),
+                        trigger: &t.id,
+                        disabled: w.disabled,
+                    })
+                })
+                .collect();
+            if json {
+                return print_json(&rows);
+            }
+            table(
+                &["TRIGGER", "WORKFLOW", "BUNDLE ID"],
+                rows.iter()
+                    .map(|r| {
+                        let name = if r.disabled { format!("{} (disabled)", r.workflow) } else { r.workflow.into() };
+                        vec![r.trigger.into(), name, r.bundleid.into()]
+                    })
+                    .collect(),
+            );
+        }
+        Cmd::Keywords { workflow, all: include_disabled, json } => {
+            let all = load_all()?;
+            let ws = scope(&all, workflow.as_deref(), include_disabled)?;
+            #[derive(Serialize)]
+            struct Row<'a> {
+                keyword: &'a str,
+                workflow: &'a str,
+                kind: &'a str,
+                title: &'a str,
+            }
+            let mut rows: Vec<Row> = ws
+                .iter()
+                .flat_map(|w| {
+                    w.keywords.iter().map(move |k| Row {
+                        keyword: &k.keyword,
+                        workflow: &w.name,
+                        kind: &k.kind,
+                        title: &k.title,
+                    })
+                })
+                .collect();
+            rows.sort_by_key(|r| r.keyword.to_lowercase());
+            if json {
+                return print_json(&rows);
+            }
+            table(
+                &["KEYWORD", "WORKFLOW", "TITLE"],
+                rows.iter().map(|r| vec![r.keyword.into(), r.workflow.into(), r.title.into()]).collect(),
+            );
+        }
+        Cmd::Run { trigger, arg, workflow } => {
+            let (wf_q, trig) = match (workflow, trigger.split_once('/')) {
+                (Some(w), _) => (Some(w), trigger.clone()),
+                (None, Some((w, t))) if !w.is_empty() && !t.is_empty() => (Some(w.to_string()), t.to_string()),
+                _ => (None, trigger.clone()),
+            };
+            let all = load_all()?;
+            let w = match wf_q {
+                Some(q) => {
+                    let w = resolve(&all, &q)?;
+                    if !w.triggers.iter().any(|t| t.id == trig) {
+                        let ids: Vec<_> = w.triggers.iter().map(|t| t.id.as_str()).collect();
+                        bail!("'{}' has no trigger '{trig}' (available: {})", w.name, ids.join(", "));
+                    }
+                    w
+                }
+                None => {
+                    let hits: Vec<_> =
+                        all.iter().filter(|w| !w.disabled && w.triggers.iter().any(|t| t.id == trig)).collect();
+                    match hits.len() {
+                        0 => bail!("no enabled workflow has trigger '{trig}' (see `alf triggers`)"),
+                        1 => hits[0],
+                        _ => {
+                            let l: Vec<_> = hits.iter().map(|w| format!("  {}/{trig}", w.id())).collect();
+                            bail!("trigger '{trig}' exists in several workflows, pick one:\n{}", l.join("\n"))
+                        }
+                    }
+                }
+            };
+            if w.disabled {
+                eprintln!("warn: '{}' is disabled; Alfred may ignore the trigger", w.name);
+            }
+            let arg = match arg.as_deref() {
+                Some("-") => Some(read_stdin()?),
+                Some(a) => Some(a.to_string()),
+                None => None,
+            };
+            alfred::run_trigger(&trig, w.id(), arg.as_deref())?;
+        }
+        Cmd::Search { query } => alfred::search(&query.join(" "))?,
+        Cmd::Action { items, as_type } => {
+            let items: Vec<String> = items
+                .into_iter()
+                .map(|i| match std::fs::canonicalize(&i) {
+                    Ok(p) if as_type.as_deref().is_none_or(|t| t == "file") => p.to_string_lossy().into_owned(),
+                    _ => i,
+                })
+                .collect();
+            alfred::action(&items, as_type.as_deref())?
+        }
+        Cmd::Browse { path } => {
+            let p = std::fs::canonicalize(&path).map(|p| p.to_string_lossy().into_owned()).unwrap_or(path);
+            alfred::browse(&p)?
+        }
+        Cmd::Enable { workflow } => set_disabled(&workflow, false)?,
+        Cmd::Disable { workflow } => set_disabled(&workflow, true)?,
+        Cmd::Reload { workflow } => {
+            let all = load_all()?;
+            alfred::reload(resolve(&all, &workflow)?.id())?
+        }
+        Cmd::Reveal { workflow, config, details } => {
+            let all = load_all()?;
+            alfred::reveal(resolve(&all, &workflow)?.id(), config, details)?
+        }
+        Cmd::Path { workflow } => match workflow {
+            Some(q) => println!("{}", resolve(&load_all()?, &q)?.path.display()),
+            None => println!("{}", workflow::prefs_dir()?.join("workflows").display()),
+        },
+        Cmd::Open { workflow, edit } => {
+            let all = load_all()?;
+            let w = resolve(&all, &workflow)?;
+            let status = if edit {
+                let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
+                Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("{editor} \"$1\""))
+                    .arg("sh")
+                    .arg(&w.path)
+                    .current_dir(&w.path)
+                    .status()?
+            } else {
+                Command::new("open").arg(&w.path).status()?
+            };
+            if !status.success() {
+                bail!("open failed");
+            }
+        }
+        Cmd::Var(v) => var(v)?,
+        Cmd::Install { file } => {
+            if file.extension().and_then(|e| e.to_str()) != Some("alfredworkflow") {
+                bail!("expected a .alfredworkflow file");
+            }
+            if !file.is_file() {
+                bail!("{} not found", file.display());
+            }
+            if !Command::new("open").arg(&file).status()?.success() {
+                bail!("open failed");
+            }
+            println!("Opened in Alfred — confirm the import there.");
+        }
+        Cmd::Remove { workflow, yes } => {
+            let all = load_all()?;
+            let w = resolve(&all, &workflow)?;
+            if !yes && !confirm(&format!("Move '{}' ({}) to Trash?", w.name, w.path.display()))? {
+                bail!("aborted");
+            }
+            let out = Command::new("osascript")
+                .args([
+                    "-e",
+                    "on run argv\ntell application \"Finder\" to delete (POSIX file (item 2 of argv) as alias)\nend run",
+                    "_",
+                ])
+                .arg(&w.path)
+                .output()?;
+            if !out.status.success() {
+                bail!("trash failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+            println!("Moved '{}' to Trash.", w.name);
+        }
+        Cmd::Theme { name } => alfred::set_theme(&name)?,
+        Cmd::Completions { shell } => {
+            clap_complete::generate(shell, &mut Cli::command(), "alf", &mut std::io::stdout());
+        }
+    }
+    Ok(())
+}
+
+fn var(cmd: VarCmd) -> Result<()> {
+    let all = load_all()?;
+    match cmd {
+        VarCmd::List { workflow, reveal, json } => {
+            let w = resolve(&all, &workflow)?;
+            let vars = masked(&w.vars, reveal);
+            if json {
+                return print_json(&vars);
+            }
+            var_table(&vars);
+        }
+        VarCmd::Get { workflow, name } => {
+            let w = resolve(&all, &workflow)?;
+            let v = w.vars.iter().find(|v| v.name == name).with_context(|| format!("no variable '{name}'"))?;
+            println!("{}", v.value.clone().unwrap_or_default());
+        }
+        VarCmd::Set { workflow, name, value, export } => {
+            let w = resolve(&all, &workflow)?;
+            alfred::set_config(&name, &value, w.id(), export)?;
+        }
+        VarCmd::Unset { workflow, name } => {
+            let w = resolve(&all, &workflow)?;
+            alfred::remove_config(&name, w.id())?;
+        }
+    }
+    Ok(())
+}
+
+fn set_disabled(q: &str, disabled: bool) -> Result<()> {
+    let all = load_all()?;
+    let w = resolve(&all, q)?;
+    if w.disabled == disabled {
+        println!("'{}' already {}", w.name, if disabled { "disabled" } else { "enabled" });
+        return Ok(());
+    }
+    let st = Command::new("plutil")
+        .args(["-replace", "disabled", "-bool", if disabled { "true" } else { "false" }])
+        .arg(w.path.join("info.plist"))
+        .status()?;
+    if !st.success() {
+        bail!("plutil failed");
+    }
+    if let Err(e) = alfred::reload(w.id()) {
+        eprintln!("warn: reload failed ({e}); restart Alfred to apply");
+    }
+    println!("{} '{}'", if disabled { "Disabled" } else { "Enabled" }, w.name);
+    Ok(())
+}
+
+/// Workflows in scope for triggers/keywords listings.
+fn scope<'a>(all: &'a [Workflow], q: Option<&str>, include_disabled: bool) -> Result<Vec<&'a Workflow>> {
+    Ok(match q {
+        Some(q) => vec![resolve(all, q)?],
+        None => all.iter().filter(|w| include_disabled || !w.disabled).collect(),
+    })
+}
+
+fn looks_secret(name: &str) -> bool {
+    let n = name.to_lowercase().replace("keyword", "");
+    ["key", "token", "secret", "pass", "pwd", "auth", "cookie", "credential", "session"]
+        .iter()
+        .any(|s| n.contains(s))
+}
+
+fn masked(vars: &[workflow::Var], reveal: bool) -> Vec<workflow::Var> {
+    vars.iter()
+        .cloned()
+        .map(|mut v| {
+            if !reveal && looks_secret(&v.name) && v.value.as_deref().is_some_and(|x| !x.is_empty()) {
+                v.value = Some("•••••• (--reveal)".into());
+            }
+            v
+        })
+        .collect()
+}
+
+fn var_table(vars: &[workflow::Var]) {
+    table(
+        &["NAME", "SOURCE", "VALUE", "EXPORT"],
+        vars.iter()
+            .map(|v| {
+                vec![
+                    v.name.clone(),
+                    v.source.clone(),
+                    truncate(&v.value.clone().unwrap_or_default().replace('\n', "⏎"), 60),
+                    if v.source == "env" { yn(v.export) } else { String::new() },
+                ]
+            })
+            .collect(),
+    );
+}
+
+fn yn(b: bool) -> String {
+    if b { "yes" } else { "no" }.into()
+}
+
+fn join<'a>(it: impl Iterator<Item = &'a str>, max: usize) -> String {
+    truncate(&it.collect::<Vec<_>>().join(", "), max)
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max - 1).collect::<String>() + "…"
+    }
+}
+
+fn table(headers: &[&str], rows: Vec<Vec<String>>) {
+    if rows.is_empty() {
+        println!("(none)");
+        return;
+    }
+    let width = |s: &str| s.chars().count();
+    let mut w: Vec<usize> = headers.iter().map(|h| width(h)).collect();
+    for r in &rows {
+        for (i, c) in r.iter().enumerate() {
+            w[i] = w[i].max(width(c));
+        }
+    }
+    let line = |cells: Vec<&str>| {
+        let mut out = String::new();
+        for (i, c) in cells.iter().enumerate() {
+            if i + 1 == cells.len() {
+                out.push_str(c);
+            } else {
+                out.push_str(c);
+                out.push_str(&" ".repeat(w[i] - width(c) + 2));
+            }
+        }
+        out.trim_end().to_string()
+    };
+    let mut so = std::io::stdout().lock();
+    let _ = writeln!(so, "{}", line(headers.to_vec()));
+    for r in &rows {
+        if writeln!(so, "{}", line(r.iter().map(String::as_str).collect())).is_err() {
+            return; // broken pipe (e.g. `| head`)
+        }
+    }
+}
+
+fn print_json<T: Serialize>(v: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+fn read_stdin() -> Result<String> {
+    let mut s = String::new();
+    std::io::stdin().read_to_string(&mut s)?;
+    Ok(s.trim_end_matches('\n').to_string())
+}
+
+fn confirm(msg: &str) -> Result<bool> {
+    eprint!("{msg} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s)?;
+    Ok(matches!(s.trim(), "y" | "Y" | "yes"))
+}
