@@ -44,12 +44,20 @@ pub struct Keyword {
     pub keyword: String,
     pub title: String,
     pub kind: String,
+    /// as written in info.plist, before `{var:…}` expansion
+    #[serde(skip)]
+    pub raw: String,
+    /// position in info.plist `objects`
+    #[serde(skip)]
+    pub index: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Trigger {
     pub id: String,
     pub url_handler: bool,
+    #[serde(skip)]
+    pub index: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,6 +87,7 @@ pub struct Workflow {
     pub version: String,
     pub createdby: String,
     pub description: String,
+    pub webaddress: String,
     pub keywords: Vec<Keyword>,
     pub triggers: Vec<Trigger>,
     pub hotkeys: Vec<Hotkey>,
@@ -147,7 +156,7 @@ impl Workflow {
         let mut keywords = Vec::new();
         let mut triggers = Vec::new();
         let mut hotkeys = Vec::new();
-        for obj in d.get("objects").and_then(Value::as_array).into_iter().flatten() {
+        for (index, obj) in d.get("objects").and_then(Value::as_array).into_iter().flatten().enumerate() {
             let Some(o) = obj.as_dictionary() else { continue };
             let ty = s(o, "type");
             let cfg = o.get("config").and_then(Value::as_dictionary).unwrap_or(&empty);
@@ -159,6 +168,7 @@ impl Workflow {
                 "alfred.workflow.trigger.external" => triggers.push(Trigger {
                     id: s(cfg, "triggerid"),
                     url_handler: matches!(cfg.get("availableviaurlhandler"), Some(Value::Boolean(true))),
+                    index,
                 }),
                 "alfred.workflow.trigger.hotkey" => {
                     if let Some(keys) = hotkey_label(cfg) {
@@ -169,9 +179,11 @@ impl Workflow {
                     let kw = s(cfg, "keyword");
                     if !kw.is_empty() {
                         keywords.push(Keyword {
+                            raw: kw.clone(),
                             keyword: kw,
                             title,
                             kind: ty.trim_start_matches("alfred.workflow.").to_string(),
+                            index,
                         });
                     }
                 }
@@ -245,6 +257,7 @@ impl Workflow {
             version: s(d, "version"),
             createdby: s(d, "createdby"),
             description: s(d, "description"),
+            webaddress: s(d, "webaddress"),
             keywords,
             triggers,
             hotkeys,
@@ -288,6 +301,64 @@ pub fn set_disabled(w: &Workflow, disabled: bool) -> Result<bool> {
     }
     crate::alfred::reload(w.id()).context("reload failed; restart Alfred to apply")?;
     Ok(true)
+}
+
+fn plutil_set(w: &Workflow, keypath: &str, value: &str) -> Result<()> {
+    let st = std::process::Command::new("plutil")
+        .args(["-replace", keypath, "-string", value])
+        .arg(w.path.join("info.plist"))
+        .status()?;
+    if !st.success() {
+        bail!("plutil failed setting {keypath}");
+    }
+    Ok(())
+}
+
+/// Top-level info.plist fields the TUI can edit: (key, label).
+pub const FIELDS: &[(&str, &str)] = &[
+    ("name", "Name"),
+    ("description", "Description"),
+    ("bundleid", "Bundle id"),
+    ("version", "Version"),
+    ("createdby", "Created by"),
+    ("webaddress", "Website"),
+];
+
+/// Set a top-level field, then reload (under the new id when it changed).
+pub fn set_field(w: &Workflow, key: &str, value: &str) -> Result<()> {
+    if !FIELDS.iter().any(|(k, _)| *k == key) {
+        bail!("'{key}' isn't an editable field");
+    }
+    if matches!(key, "name" | "bundleid") && value.trim().is_empty() {
+        bail!("{key} can't be empty");
+    }
+    if key == "bundleid" && value.contains(char::is_whitespace) {
+        bail!("a bundle id can't contain spaces");
+    }
+    plutil_set(w, key, value)?;
+    let id = if key == "bundleid" { value } else { w.id() };
+    crate::alfred::reload(id).context("saved, but reload failed; restart Alfred to apply")
+}
+
+/// Change a keyword (the text you type in Alfred).
+pub fn set_keyword(w: &Workflow, k: &Keyword, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        bail!("keyword can't be empty");
+    }
+    if k.raw.contains("{var:") {
+        bail!("this keyword comes from a variable ({}); edit it in Variables", k.raw);
+    }
+    plutil_set(w, &format!("objects.{}.config.keyword", k.index), value)?;
+    crate::alfred::reload(w.id()).context("saved, but reload failed; restart Alfred to apply")
+}
+
+/// Rename an external trigger id.
+pub fn set_trigger_id(w: &Workflow, t: &Trigger, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        bail!("trigger id can't be empty");
+    }
+    plutil_set(w, &format!("objects.{}.config.triggerid", t.index), value)?;
+    crate::alfred::reload(w.id()).context("saved, but reload failed; restart Alfred to apply")
 }
 
 /// Move the workflow folder to the Trash (Finder, so it can be put back).

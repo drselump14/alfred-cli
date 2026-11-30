@@ -26,6 +26,8 @@ alf completions zsh > ~/.zfunc/_alf
 | `alf install FILE.alfredworkflow` / `alf remove WF` | install / move to Trash |
 | `alf theme NAME` | switch theme |
 | `alf hotkey ls [WF] [--all] [--json]` / `alf hotkey set WF KEYS [--slot S] [-n]` / `alf hotkey clear WF` | workflow hotkeys (`ctrl+cmd+c`, `hyper+k`, …) |
+| `alf updates [--all] [--json]` | workflows with a newer version in the Alfred Gallery |
+| `alf update WF… \| --all [--no-wait]` | download the latest gallery versions, then open Alfred's update dialog for each, one at a time (Enter for the next); ends with which ones updated |
 | `alf tui` | everything above in a terminal UI |
 
 `WF` = bundle id, folder uid, name, or unique substring of any.
@@ -33,11 +35,16 @@ Secret-looking variable values (key/token/secret/pass…) masked unless `--revea
 
 ## TUI
 
-`alf tui`: workflows on the left (`/` filters by name, bundle id or keyword; `space` enables/disables; `R` reload, `v` reveal in Alfred, `o` open folder, `X` move to Trash after asking). `Enter` opens the details with tabs (`1`-`4` or `←→`):
+`alf tui`: workflows on the left (`/` filters by name, bundle id or keyword; `space` enables/disables; `R` reload, `v` reveal in Alfred, `o` open folder, `X` move to Trash after asking). `l`/`Enter` opens the details: one list with a section per kind, empty ones left out (`j`/`k` move, `J`/`K` jump sections, `1`-`5` jump to Info · Keywords · Triggers · Hotkeys · Variables, `h`/`Esc` back). The border shows the workflow's name and state on top, its gallery status at the bottom. `Enter` acts on the selected item:
 
-- **Keywords**: `Enter` opens Alfred with that keyword
-- **Triggers**: `Enter` runs it, with an optional argument
-- **Hotkeys**: every hotkey slot; `Enter` sets the key (type it, or `Ctrl-R` to record a press in terminals with the kitty keyboard protocol), `x` clears
-- **Variables**: `Enter` edits, `u` unsets (configuration falls back to its default), `m` shows masked secrets
+- **Info**: edit name, description, bundle id, version, author, website
+- **Keywords**: edit the keyword; `s` opens Alfred with it (keywords built from a variable are edited in Variables)
+- **Triggers**: run with an optional argument; `e` renames the id
+- **Hotkeys**: set the key (type it, or `Ctrl-R` to record a press in terminals with the kitty keyboard protocol); `x` clears; unassigned slots fold into "+ N empty slots" (`z` shows them)
+- **Variables**: edit; `u` unsets (configuration falls back to its default); `m` shows masked secrets
+
+Edit boxes: `←→` `Home` `End`, `⌥←→` by word, `Ctrl-A/E`, `Ctrl-U/K` kill to start/end, `Ctrl-W` kill word, `Esc` cancels. Renaming a bundle id or trigger id breaks whatever still uses the old one (skhd `alf run -w`, scripts); the TUI says so.
+
+Updates: `⬆ <version>` marks workflows with a newer version in the Alfred Gallery (from the index Alfred keeps and refreshes itself; its age is in the header). `u` shows only those, `U` downloads the latest version and opens Alfred's own update dialog, `A` does that for all of them one by one (the TUI steps aside meanwhile), `p` opens the gallery page.
 
 Actions go through the same code as the commands above.

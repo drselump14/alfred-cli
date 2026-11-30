@@ -1,4 +1,5 @@
 mod alfred;
+mod gallery;
 mod hotkey;
 mod tui;
 mod workflow;
@@ -112,6 +113,28 @@ enum Cmd {
     Var(VarCmd),
     /// Manage workflows in a terminal UI
     Tui,
+    /// Workflows with a newer version in the Alfred Gallery
+    Updates {
+        /// Include up-to-date gallery workflows
+        #[arg(short, long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update gallery workflows: download, then open Alfred's update dialog for each (you confirm there)
+    Update {
+        /// Workflows to update (default with --all: every outdated one)
+        workflows: Vec<String>,
+        /// Every workflow with a newer gallery version
+        #[arg(short, long)]
+        all: bool,
+        /// Open all update dialogs at once instead of one at a time
+        #[arg(long)]
+        no_wait: bool,
+        /// Only download and report; open nothing
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
     /// List / set / clear workflow hotkeys
     #[command(subcommand, visible_alias = "hk")]
     Hotkey(HotkeyCmd),
@@ -449,6 +472,63 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Var(v) => var(v)?,
         Cmd::Hotkey(h) => hotkey_cmd(h)?,
         Cmd::Tui => tui::run()?,
+        Cmd::Updates { all: every, json } => {
+            let g = gallery::load()?;
+            let all = load_all()?;
+            let rows: Vec<gallery::Status> =
+                all.iter().filter_map(|w| g.status(w)).filter(|s| every || s.newer).collect();
+            if json {
+                return print_json(&rows);
+            }
+            if rows.is_empty() {
+                println!("all gallery workflows are up to date ({})", g.age());
+            } else {
+                table(
+                    &["WORKFLOW", "INSTALLED", "LATEST", "PAGE"],
+                    rows.iter()
+                        .map(|s| {
+                            let latest = if s.newer { format!("{} ↑", s.latest) } else { s.latest.clone() };
+                            vec![s.workflow.clone(), s.installed.clone(), latest, s.page.clone()]
+                        })
+                        .collect(),
+                );
+                eprintln!("gallery index {} (Alfred refreshes it); `alf update WF` installs one", g.age());
+            }
+        }
+        Cmd::Update { workflows, all: every, no_wait, dry_run } => {
+            let all = load_all()?;
+            let g = gallery::load()?;
+            if workflows.is_empty() && !every {
+                bail!("name workflows to update, or pass --all (see `alf updates`)");
+            }
+            let mut targets = vec![];
+            if every {
+                targets.extend(all.iter().filter_map(|w| g.status(w)).filter(|s| s.newer));
+            }
+            for q in &workflows {
+                let w = resolve(&all, q)?;
+                let s = g.status(w).with_context(|| format!("'{}' isn't from the Alfred Gallery", w.name))?;
+                if !s.newer {
+                    println!("'{}' is up to date ({})", w.name, s.installed);
+                } else if !targets.iter().any(|t: &gallery::Status| t.bundleid == s.bundleid) {
+                    targets.push(s);
+                }
+            }
+            eprintln!("gallery index {}", g.age());
+            if dry_run {
+                for s in &targets {
+                    match gallery::download(s) {
+                        Ok(f) => println!("  ✓ {}  {} → {}  ({})", s.workflow, s.installed, s.latest, f.display()),
+                        Err(e) => println!("  ✗ {}: {e:#}", s.workflow),
+                    }
+                }
+                if targets.is_empty() {
+                    println!("nothing to update");
+                }
+                return Ok(());
+            }
+            gallery::update_batch(&targets, !no_wait && std::io::IsTerminal::is_terminal(&std::io::stdin()))?;
+        }
         Cmd::Install { file } => {
             if file.extension().and_then(|e| e.to_str()) != Some("alfredworkflow") {
                 bail!("expected a .alfredworkflow file");
