@@ -115,7 +115,7 @@ fn plain(v: &Value) -> Option<String> {
     }
 }
 
-fn hotkey_label(cfg: &Dictionary) -> Option<String> {
+pub fn hotkey_label(cfg: &Dictionary) -> Option<String> {
     let key = s(cfg, "hotstring");
     let mods = int(cfg, "hotmod");
     if key.is_empty() && mods == 0 {

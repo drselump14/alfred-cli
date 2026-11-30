@@ -1,4 +1,5 @@
 mod alfred;
+mod hotkey;
 mod workflow;
 
 use anyhow::{Context, Result, bail};
@@ -108,6 +109,9 @@ enum Cmd {
     /// Manage workflow variables / user configuration
     #[command(subcommand)]
     Var(VarCmd),
+    /// List / set / clear workflow hotkeys
+    #[command(subcommand, visible_alias = "hk")]
+    Hotkey(HotkeyCmd),
     /// Install a .alfredworkflow file
     Install { file: std::path::PathBuf },
     /// Move a workflow to the Trash
@@ -120,6 +124,38 @@ enum Cmd {
     Theme { name: String },
     /// Generate shell completions
     Completions { shell: clap_complete::Shell },
+}
+
+#[derive(Subcommand)]
+enum HotkeyCmd {
+    /// List hotkey slots (assigned ones unless --all)
+    #[command(visible_alias = "ls")]
+    List {
+        workflow: Option<String>,
+        /// Include slots with no key set
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set a slot's key, e.g. `alf hotkey set "Banner Be Gone" ctrl+backspace`
+    Set {
+        workflow: String,
+        /// mod+mod+key: cmd ctrl alt shift hyper meh + a-z 0-9 f1-f20 return tab space backspace …
+        keys: String,
+        /// Which hotkey trigger, if the workflow has several: uid prefix or note text
+        #[arg(long)]
+        slot: Option<String>,
+        /// Check the workflow / slot / keys, write nothing
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
+    /// Remove a slot's key
+    Clear {
+        workflow: String,
+        #[arg(long)]
+        slot: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -400,6 +436,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Var(v) => var(v)?,
+        Cmd::Hotkey(h) => hotkey_cmd(h)?,
         Cmd::Install { file } => {
             if file.extension().and_then(|e| e.to_str()) != Some("alfredworkflow") {
                 bail!("expected a .alfredworkflow file");
@@ -463,6 +500,55 @@ fn var(cmd: VarCmd) -> Result<()> {
         VarCmd::Unset { workflow, name } => {
             let w = resolve(&all, &workflow)?;
             alfred::remove_config(&name, workflow::require_bundleid(w)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn hotkey_cmd(h: HotkeyCmd) -> Result<()> {
+    let all = load_all()?;
+    match h {
+        HotkeyCmd::List { workflow, all: every, json } => {
+            let ws: Vec<&Workflow> = match &workflow {
+                Some(q) => vec![resolve(&all, q)?],
+                None => all.iter().collect(),
+            };
+            let mut rows = vec![];
+            for w in ws {
+                rows.extend(hotkey::slots(w)?.into_iter().filter(|s| every || s.keys.is_some()));
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                table(
+                    &["KEYS", "WORKFLOW", "SLOT", "NOTE"],
+                    rows.iter()
+                        .map(|s| {
+                            vec![
+                                s.keys.clone().unwrap_or_else(|| "-".into()),
+                                s.workflow.clone(),
+                                s.uid.chars().take(8).collect(),
+                                s.note.clone().unwrap_or_default().lines().next().unwrap_or("").to_string(),
+                            ]
+                        })
+                        .collect(),
+                );
+            }
+        }
+        HotkeyCmd::Set { workflow, keys, slot, dry_run } => {
+            let w = resolve(&all, &workflow)?;
+            let was = hotkey::set(w, slot.as_deref(), Some(&keys), dry_run)?;
+            let from = was.keys.as_deref().unwrap_or("-");
+            if dry_run {
+                println!("would set '{}' slot {}: {from} -> {keys}", w.name, &was.uid[..8.min(was.uid.len())]);
+            } else {
+                println!("'{}' slot {}: {from} -> {keys}", w.name, &was.uid[..8.min(was.uid.len())]);
+            }
+        }
+        HotkeyCmd::Clear { workflow, slot } => {
+            let w = resolve(&all, &workflow)?;
+            let was = hotkey::set(w, slot.as_deref(), None, false)?;
+            println!("'{}' slot {}: {} -> -", w.name, &was.uid[..8.min(was.uid.len())], was.keys.as_deref().unwrap_or("-"));
         }
     }
     Ok(())
