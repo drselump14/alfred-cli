@@ -1,5 +1,6 @@
 mod alfred;
 mod hotkey;
+mod tui;
 mod workflow;
 
 use anyhow::{Context, Result, bail};
@@ -109,6 +110,8 @@ enum Cmd {
     /// Manage workflow variables / user configuration
     #[command(subcommand)]
     Var(VarCmd),
+    /// Manage workflows in a terminal UI
+    Tui,
     /// List / set / clear workflow hotkeys
     #[command(subcommand, visible_alias = "hk")]
     Hotkey(HotkeyCmd),
@@ -445,6 +448,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Var(v) => var(v)?,
         Cmd::Hotkey(h) => hotkey_cmd(h)?,
+        Cmd::Tui => tui::run()?,
         Cmd::Install { file } => {
             if file.extension().and_then(|e| e.to_str()) != Some("alfredworkflow") {
                 bail!("expected a .alfredworkflow file");
@@ -464,17 +468,7 @@ fn run(cli: Cli) -> Result<()> {
             if !yes && !confirm(&format!("Move '{}' ({}) to Trash?", w.name, w.path.display()))? {
                 bail!("aborted");
             }
-            let out = Command::new("osascript")
-                .args([
-                    "-e",
-                    "on run argv\ntell application \"Finder\" to delete (POSIX file (item 2 of argv) as alias)\nend run",
-                    "_",
-                ])
-                .arg(&w.path)
-                .output()?;
-            if !out.status.success() {
-                bail!("trash failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-            }
+            workflow::trash(w)?;
             println!("Moved '{}' to Trash.", w.name);
         }
         Cmd::Theme { name } => alfred::set_theme(&name)?,
@@ -570,21 +564,12 @@ fn is_bundle_id(s: &str) -> bool {
 fn set_disabled(q: &str, disabled: bool) -> Result<()> {
     let all = load_all()?;
     let w = resolve(&all, q)?;
-    if w.disabled == disabled {
-        println!("'{}' already {}", w.name, if disabled { "disabled" } else { "enabled" });
-        return Ok(());
+    let what = if disabled { "disabled" } else { "enabled" };
+    match workflow::set_disabled(w, disabled) {
+        Ok(false) => println!("'{}' already {what}", w.name),
+        Ok(true) => println!("{} '{}'", if disabled { "Disabled" } else { "Enabled" }, w.name),
+        Err(e) => eprintln!("warn: {e:#}"),
     }
-    let st = Command::new("plutil")
-        .args(["-replace", "disabled", "-bool", if disabled { "true" } else { "false" }])
-        .arg(w.path.join("info.plist"))
-        .status()?;
-    if !st.success() {
-        bail!("plutil failed");
-    }
-    if let Err(e) = alfred::reload(w.id()) {
-        eprintln!("warn: reload failed ({e}); restart Alfred to apply");
-    }
-    println!("{} '{}'", if disabled { "Disabled" } else { "Enabled" }, w.name);
     Ok(())
 }
 

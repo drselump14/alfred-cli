@@ -274,6 +274,38 @@ pub fn load_all() -> Result<Vec<Workflow>> {
     Ok(out)
 }
 
+/// Enable / disable in info.plist, then reload. Ok(false) if already so.
+pub fn set_disabled(w: &Workflow, disabled: bool) -> Result<bool> {
+    if w.disabled == disabled {
+        return Ok(false);
+    }
+    let st = std::process::Command::new("plutil")
+        .args(["-replace", "disabled", "-bool", if disabled { "true" } else { "false" }])
+        .arg(w.path.join("info.plist"))
+        .status()?;
+    if !st.success() {
+        bail!("plutil failed");
+    }
+    crate::alfred::reload(w.id()).context("reload failed; restart Alfred to apply")?;
+    Ok(true)
+}
+
+/// Move the workflow folder to the Trash (Finder, so it can be put back).
+pub fn trash(w: &Workflow) -> Result<()> {
+    let out = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "on run argv\ntell application \"Finder\" to delete (POSIX file (item 2 of argv) as alias)\nend run",
+            "_",
+        ])
+        .arg(&w.path)
+        .output()?;
+    if !out.status.success() {
+        bail!("trash failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
 /// Exact match only (uid, bundle id, or case-insensitive name) — for destructive ops.
 pub fn resolve_exact<'a>(all: &'a [Workflow], q: &str) -> Result<&'a Workflow> {
     let ql = q.to_lowercase();
