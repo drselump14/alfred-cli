@@ -341,6 +341,19 @@ fn run(cli: Cli) -> Result<()> {
             );
         }
         Cmd::Run { trigger, arg, workflow } => {
+            let arg = match arg.as_deref() {
+                Some("-") => Some(read_stdin()?),
+                Some(a) => Some(a.to_string()),
+                None => None,
+            };
+            // Fast path (hotkeys run this on every press): with a bundle id,
+            // skip reading every workflow and let Alfred check the trigger.
+            // On an error fall through, so the message lists what exists.
+            if let Some(w) = workflow.as_deref().filter(|w| is_bundle_id(w))
+                && alfred::run_trigger(&trigger, w, arg.as_deref()).is_ok()
+            {
+                return Ok(());
+            }
             let all = load_all()?;
             // `WF/TRIGGER` shorthand, unless WF matches nothing — then the whole string is a trigger id.
             let (wf_q, trig) = match (workflow, trigger.split_once('/')) {
@@ -380,11 +393,6 @@ fn run(cli: Cli) -> Result<()> {
             if w.disabled {
                 eprintln!("warn: '{}' is disabled; Alfred may ignore the trigger", w.name);
             }
-            let arg = match arg.as_deref() {
-                Some("-") => Some(read_stdin()?),
-                Some(a) => Some(a.to_string()),
-                None => None,
-            };
             alfred::run_trigger(&trig, w.id(), arg.as_deref())?;
         }
         Cmd::Search { query } => alfred::search(&query.join(" "))?,
@@ -552,6 +560,11 @@ fn hotkey_cmd(h: HotkeyCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `com.example.thing`: dotted, no spaces or slashes (names and uids aren't).
+fn is_bundle_id(s: &str) -> bool {
+    s.contains('.') && !s.contains([' ', '/']) && !s.starts_with("user.workflow.")
 }
 
 fn set_disabled(q: &str, disabled: bool) -> Result<()> {
