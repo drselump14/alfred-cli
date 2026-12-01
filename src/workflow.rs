@@ -3,6 +3,7 @@ use plist::{Dictionary, Value};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 /// Locate the active Alfred.alfredpreferences directory.
@@ -361,7 +362,19 @@ pub fn set_trigger_id(w: &Workflow, t: &Trigger, value: &str) -> Result<()> {
     crate::alfred::reload(w.id()).context("saved, but reload failed; restart Alfred to apply")
 }
 
+/// Best-effort guess that Trash won't work before even trying — Dropbox and
+/// iCloud Drive both put synced folders under `~/Library/CloudStorage/...`,
+/// and their File Provider routinely refuses to Trash items it provides.
+pub fn trash_likely_unsupported(w: &Workflow) -> bool {
+    w.path.components().any(|c| c.as_os_str() == "CloudStorage")
+}
+
 /// Move the workflow folder to the Trash (Finder, so it can be put back).
+/// Finder's `delete` can report success while leaving the folder in place —
+/// seen with Alfred preferences synced through Dropbox/iCloud's File
+/// Provider, which doesn't support Trash for items it provides — so the
+/// move is verified rather than trusted, and `remove_permanent` is the
+/// fallback for when that's the case.
 pub fn trash(w: &Workflow) -> Result<()> {
     let out = std::process::Command::new("osascript")
         .args([
@@ -371,10 +384,26 @@ pub fn trash(w: &Workflow) -> Result<()> {
         ])
         .arg(&w.path)
         .output()?;
-    if !out.status.success() {
-        bail!("trash failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    if w.path.is_dir() {
+        let detail = if !out.status.success() {
+            format!(": {}", String::from_utf8_lossy(&out.stderr).trim())
+        } else {
+            String::new()
+        };
+        bail!(
+            "couldn't move '{}' to Trash{detail} (common with Dropbox/iCloud-synced Alfred \
+             preferences, whose file provider doesn't support Trash there); `alf remove --permanent` \
+             deletes without Trash (no undo)",
+            w.name
+        );
     }
     Ok(())
+}
+
+/// Delete a workflow without using Trash at all — no undo. Fallback for
+/// when `trash` can't move it (see its doc comment).
+pub fn remove_permanent(w: &Workflow) -> Result<()> {
+    fs::remove_dir_all(&w.path).with_context(|| format!("delete {}", w.path.display()))
 }
 
 /// Exact match only (uid, bundle id, or case-insensitive name) — for destructive ops.
@@ -392,6 +421,133 @@ pub fn resolve_exact<'a>(all: &'a [Workflow], q: &str) -> Result<&'a Workflow> {
     }
 }
 
+/// Alfred keys a workflow's cache folder by bundle id (falling back to the
+/// folder uid, same as `id()`).
+fn data_dir(w: &Workflow) -> Option<PathBuf> {
+    Some(dirs::home_dir()?.join("Library/Caches/com.runningwithcrayons.Alfred/Workflow Data").join(w.id()))
+}
+
+/// Path to a workflow's debug log in Alfred's cache, if it's written one yet.
+/// The log file itself is usually `<id>.log` (what `inject_debug` targets),
+/// but workflow authors can name it anything.
+pub fn log_path(w: &Workflow) -> Option<PathBuf> {
+    let dir = data_dir(w)?;
+    let preferred = dir.join(format!("{}.log", w.id()));
+    if preferred.is_file() {
+        return Some(preferred);
+    }
+    fs::read_dir(&dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("log"))
+        .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH))
+}
+
+fn debug_backup_path(w: &Workflow) -> PathBuf {
+    w.path.join(".alf-debug-backup.json")
+}
+
+#[derive(Serialize, serde::Deserialize)]
+struct BackedScript {
+    index: usize,
+    script: String,
+}
+
+/// Alfred runs an object's inline `script` by writing it to a temp file and
+/// executing it, honoring a shebang line if present. So a script with a
+/// non-shell shebang (python3, ruby, osascript, ...) must be skipped —
+/// prepending a shell `exec` redirect would just be invalid syntax to that
+/// interpreter. With no shebang it falls back to the default shell, so we
+/// only skip those if they contain a strong sign of another language.
+fn is_shell_script(script: &str) -> bool {
+    let trimmed = script.trim_start();
+    if let Some(shebang) = trimmed.lines().next().filter(|l| l.starts_with("#!")) {
+        return ["bash", "zsh", "dash", "/sh", "ash"].iter().any(|m| shebang.contains(m));
+    }
+    const OTHER_LANG: &[&str] = &[
+        "<?php",
+        "tell application",
+        "import ",
+        "def ",
+        "require ",
+        "puts ",
+        "use strict",
+        "function(",
+        "package main",
+        "#!/usr/bin/env",
+    ];
+    !OTHER_LANG.iter().any(|m| trimmed.contains(m))
+}
+
+/// Wrap a workflow's inline Script Filter / Run Script objects (ones with no
+/// separate `scriptfile`) so they log to `~/Library/Caches/.../Workflow
+/// Data/<id>/<id>.log`, for workflows that don't already write one. Script
+/// Filter stdout is Alfred's own result protocol, so only its stderr is
+/// captured there; Run Script output (which Alfred ignores either way) gets
+/// both streams. Originals are backed up next to info.plist for `uninject_debug`.
+/// Returns (log path, objects wrapped, objects skipped as not plain shell).
+pub fn inject_debug(w: &Workflow) -> Result<(PathBuf, usize, usize)> {
+    let backup_file = debug_backup_path(w);
+    if backup_file.is_file() {
+        bail!("'{}' already has debug logging injected (undo with `alf debug --uninject`)", w.name);
+    }
+    let dir = data_dir(w).context("no home dir")?;
+    fs::create_dir_all(&dir)?;
+    let log = dir.join(format!("{}.log", w.id()));
+    // created up front so `tail -f` doesn't sit there complaining the file is missing
+    fs::OpenOptions::new().create(true).append(true).open(&log)?;
+
+    let info = w.path.join("info.plist");
+    let root = Value::from_file(&info).with_context(|| format!("read {}", info.display()))?;
+    let d = root.as_dictionary().context("info.plist is not a dict")?;
+    let empty = Dictionary::new();
+
+    let mut backed = Vec::new();
+    let mut skipped = 0usize;
+    for (index, obj) in d.get("objects").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let Some(o) = obj.as_dictionary() else { continue };
+        let ty = s(o, "type");
+        let is_filter = ty == "alfred.workflow.input.scriptfilter";
+        let is_run = ty == "alfred.workflow.action.script";
+        if !is_filter && !is_run {
+            continue;
+        }
+        let cfg = o.get("config").and_then(Value::as_dictionary).unwrap_or(&empty);
+        let script = s(cfg, "script");
+        if !s(cfg, "scriptfile").is_empty() || script.is_empty() || !is_shell_script(&script) {
+            skipped += 1;
+            continue;
+        }
+        let prefix = if is_filter {
+            format!("exec 2>>'{}'\n", log.display())
+        } else {
+            format!("exec >>'{}' 2>&1\n", log.display())
+        };
+        plutil_set(w, &format!("objects.{index}.config.script"), &format!("{prefix}{script}"))?;
+        backed.push(BackedScript { index, script });
+    }
+    if backed.is_empty() {
+        bail!("'{}' has no inline Script Filter / Run Script to wrap", w.name);
+    }
+    fs::write(&backup_file, serde_json::to_string_pretty(&backed)?)?;
+    crate::alfred::reload(w.id()).context("wrapped scripts, but reload failed; restart Alfred to apply")?;
+    Ok((log, backed.len(), skipped))
+}
+
+/// Undo `inject_debug`: restore the original scripts and drop the backup.
+pub fn uninject_debug(w: &Workflow) -> Result<()> {
+    let backup_file = debug_backup_path(w);
+    let raw = fs::read_to_string(&backup_file)
+        .with_context(|| format!("'{}' has no injected debug logging", w.name))?;
+    let backed: Vec<BackedScript> = serde_json::from_str(&raw)?;
+    for b in &backed {
+        plutil_set(w, &format!("objects.{}.config.script", b.index), &b.script)?;
+    }
+    fs::remove_file(&backup_file)?;
+    crate::alfred::reload(w.id()).context("restored scripts, but reload failed; restart Alfred to apply")
+}
+
 /// Bundle id required by Alfred's `set/remove configuration`.
 pub fn require_bundleid(w: &Workflow) -> Result<&str> {
     if w.bundleid.is_empty() {
@@ -402,6 +558,17 @@ pub fn require_bundleid(w: &Workflow) -> Result<&str> {
 
 /// Resolve a user query to exactly one workflow: exact uid/bundleid/name, then unique substring.
 pub fn resolve<'a>(all: &'a [Workflow], q: &str) -> Result<&'a Workflow> {
+    resolve_impl(all, q, true)
+}
+
+/// Same matching as `resolve`, but never pops an fzf picker — for probing a
+/// guess (e.g. is this the WF half of `WF/TRIGGER`?) where an interactive
+/// prompt would be the wrong UX for what's just a parse heuristic.
+pub fn resolve_quiet<'a>(all: &'a [Workflow], q: &str) -> Result<&'a Workflow> {
+    resolve_impl(all, q, false)
+}
+
+fn resolve_impl<'a>(all: &'a [Workflow], q: &str, interactive: bool) -> Result<&'a Workflow> {
     let ql = q.to_lowercase();
     let exact: Vec<_> = all
         .iter()
@@ -425,6 +592,9 @@ pub fn resolve<'a>(all: &'a [Workflow], q: &str) -> Result<&'a Workflow> {
         0 => bail!("no workflow matches '{q}'"),
         1 => Ok(fuzzy[0]),
         _ => {
+            if interactive && let Some(w) = fzf_pick(&fuzzy) {
+                return Ok(w);
+            }
             let mut list: Vec<_> = fuzzy.iter().take(15).map(|w| format!("  {} ({})", w.name, w.id())).collect();
             if fuzzy.len() > 15 {
                 list.push(format!("  … {} more", fuzzy.len() - 15));
@@ -432,4 +602,29 @@ pub fn resolve<'a>(all: &'a [Workflow], q: &str) -> Result<&'a Workflow> {
             bail!("'{q}' matches {} workflows:\n{}", fuzzy.len(), list.join("\n"))
         }
     }
+}
+
+/// Offer an fzf picker over ambiguous matches. `None` if fzf isn't installed,
+/// stdin/stdout isn't a terminal, or the user cancelled (Esc/Ctrl-C) —
+/// callers fall back to printing the match list.
+fn fzf_pick<'a>(ws: &[&'a Workflow]) -> Option<&'a Workflow> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return None;
+    }
+    let input: String =
+        ws.iter().enumerate().map(|(i, w)| format!("{i}\t{}\t{}\n", w.name, w.id())).collect();
+    let mut child = std::process::Command::new("fzf")
+        .args(["--delimiter=\t", "--with-nth=2,3", "--height=40%", "--reverse", "--prompt=workflow> "])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(input.as_bytes()).ok()?;
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    let idx: usize = line.split('\t').next()?.trim().parse().ok()?;
+    ws.get(idx).copied()
 }

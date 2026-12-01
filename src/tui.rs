@@ -6,7 +6,7 @@
 //! commands, then the list reloads from disk.
 
 use crate::workflow::{self, Var, Workflow, load_all};
-use crate::{alfred, gallery, hotkey};
+use crate::{ai, alfred, gallery, hotkey};
 use anyhow::Result;
 use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
@@ -18,6 +18,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState};
 use ratatui::{DefaultTerminal, Frame};
+use std::path::PathBuf;
 
 /// A section of the detail list.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -188,6 +189,9 @@ enum Mode {
     Search,
     Prompt { ask: Ask, ed: LineEdit, recording: bool },
     ConfirmTrash,
+    /// shown after ConfirmTrash's `trash()` fails to actually move it (e.g.
+    /// Dropbox/iCloud-synced prefs) — offers a real, undo-less delete instead
+    ConfirmPermanent,
     Help,
 }
 
@@ -208,6 +212,16 @@ struct App {
     only_updates: bool,
     /// set by `A`: the event loop hands the terminal to the batch update
     batch: Vec<gallery::Status>,
+    /// set by `L`: the event loop hands the terminal to `tail -f` on this log
+    tail_log: Option<PathBuf>,
+    /// set by Ctrl-S in the search bar: the event loop runs the aichat ranking for this query
+    ai_query: Option<String>,
+    ai_busy: bool,
+    /// true while `ai_hits` (not `filter`) decides what's shown
+    ai_active: bool,
+    /// ranked indices into `all`, from the last successful AI search
+    ai_hits: Vec<usize>,
+    ai_err: Option<String>,
 }
 
 impl App {
@@ -229,25 +243,36 @@ impl App {
             gallery: gallery::load().ok(),
             only_updates: false,
             batch: vec![],
+            tail_log: None,
+            ai_query: None,
+            ai_busy: false,
+            ai_active: false,
+            ai_hits: vec![],
+            ai_err: None,
         };
         a.load_slots();
         Ok(a)
     }
 
     fn visible(&self) -> Vec<usize> {
-        let q = self.filter.to_lowercase();
-        self.all
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| !self.only_updates || self.update_for(w).is_some())
-            .filter(|(_, w)| {
-                q.is_empty()
-                    || w.name.to_lowercase().contains(&q)
-                    || w.bundleid.to_lowercase().contains(&q)
-                    || w.keywords.iter().any(|k| k.keyword.to_lowercase().contains(&q))
-            })
-            .map(|(i, _)| i)
-            .collect()
+        let base: Vec<usize> = if self.ai_active {
+            self.ai_hits.clone()
+        } else {
+            let q = self.filter.to_lowercase();
+            self.all
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| {
+                    q.is_empty()
+                        || w.name.to_lowercase().contains(&q)
+                        || w.bundleid.to_lowercase().contains(&q)
+                        || w.description.to_lowercase().contains(&q)
+                        || w.keywords.iter().any(|k| k.keyword.to_lowercase().contains(&q))
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        base.into_iter().filter(|&i| !self.only_updates || self.update_for(&self.all[i]).is_some()).collect()
     }
 
     fn gallery_status(&self, w: &Workflow) -> Option<gallery::Status> {
@@ -492,8 +517,9 @@ fn draw(f: &mut Frame, app: &mut App) {
             hdr.push(Span::styled("  [only updates]", Style::new().fg(Color::Yellow)));
         }
     }
-    if !app.filter.is_empty() || matches!(app.mode, Mode::Search) {
-        hdr.push(Span::styled(format!("   /{}", app.filter), Style::new().fg(Color::Cyan)));
+    if !app.filter.is_empty() && !matches!(app.mode, Mode::Search) {
+        let mark = if app.ai_active { "🤖" } else { "/" };
+        hdr.push(Span::styled(format!("   {mark}{}", app.filter), Style::new().fg(Color::Cyan)));
     }
     f.render_widget(Line::from(hdr), top);
 
@@ -643,7 +669,7 @@ fn draw(f: &mut Frame, app: &mut App) {
 
     // footer
     let help = match (app.pane, app.item()) {
-        (Pane::List, _) => "j/k move · l/Enter details · / filter · u only updates · U update · A update all · space on/off · R reload · v reveal · o folder · X trash · q quit · ? help",
+        (Pane::List, _) => "j/k move · l/Enter details · / filter (Ctrl-S: ask aichat) · u only updates · U update · A update all · space on/off · R reload · v reveal · o folder · L debug log · X trash · q quit · ? help",
         (_, Some(Item::Keyword(_))) => "keyword · Enter edit · s open in Alfred · J/K section · 1-5 jump · h back",
         (_, Some(Item::Trigger(_))) => "trigger · Enter run (optional argument) · e rename id · J/K section · 1-5 jump · h back",
         (_, Some(Item::Hotkey(_))) => "hotkey · Enter set key · x clear · z hide/show empty · J/K section · 1-5 jump · h back",
@@ -700,9 +726,47 @@ fn draw(f: &mut Frame, app: &mut App) {
                 a,
             );
         }
+        Mode::Search => {
+            let fa = f.area();
+            let bar = Rect { x: fa.x, y: fa.y + fa.height.saturating_sub(4), width: fa.width, height: 4 };
+            f.render_widget(Clear, bar);
+            let second = if app.ai_busy {
+                Line::from(Span::styled(" asking aichat…", Style::new().fg(Color::Yellow)))
+            } else if let Some(e) = &app.ai_err {
+                Line::from(Span::styled(format!(" aichat error: {e}"), Style::new().fg(Color::Red)))
+            } else if app.ai_active {
+                Line::from(Span::styled(
+                    " aichat results shown, ranked · keep typing to go back to plain filtering",
+                    Style::new().fg(Color::Green),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    " type to filter the list live · Ctrl-S: ask aichat instead · Enter/Esc done",
+                    Style::new().fg(Color::DarkGray),
+                ))
+            };
+            f.render_widget(
+                Paragraph::new(vec![Line::from(vec![Span::raw(" /"), Span::styled(app.filter.clone(), Style::new().fg(Color::Cyan))]), second])
+                    .block(Block::bordered().title(" search / filter ").border_style(Style::new().fg(Color::Cyan))),
+                bar,
+            );
+        }
         Mode::ConfirmTrash => {
             let name = app.current().map(|w| w.name.clone()).unwrap_or_default();
             popup(f, " move to Trash? ", &[&format!("'{name}' goes to the Trash (Finder can put it back)."), "", "y yes · any other key no"]);
+        }
+        Mode::ConfirmPermanent => {
+            let name = app.current().map(|w| w.name.clone()).unwrap_or_default();
+            popup(
+                f,
+                " Trash won't work here ",
+                &[
+                    &format!("'{name}' is on Dropbox/iCloud-synced prefs, which can't Trash it."),
+                    "Permanently delete it instead? This cannot be undone.",
+                    "",
+                    "y yes · any other key no",
+                ],
+            );
         }
         Mode::Help => popup(f, " help ", HELP),
         _ => {}
@@ -710,9 +774,12 @@ fn draw(f: &mut Frame, app: &mut App) {
 }
 
 const HELP: &[&str] = &[
-    "list:     j/k ↑↓ move · / filter (name, bundle id, keyword) · Enter details",
+    "list:     j/k ↑↓ move · / filter (name, bundle id, keyword, description) · Enter details",
+    "          in that filter, Ctrl-S asks aichat to rank workflows against it instead of substring",
+    "          matching (works on meaning, not just text) · typing further goes back to plain filtering",
     "          space enable/disable · R reload · v reveal in Alfred · o open folder",
-    "          X move to Trash (asks first) · q quit",
+    "          L tail debug log, wrapping its scripts to write one if needed (Ctrl-C back)",
+    "          X move to Trash (asks first; offers permanent delete on Dropbox/iCloud) · q quit",
     "updates:  ⬆ 26.2 = newer version in the Alfred Gallery · u show only those · U update · A all",
     "          (downloads it and opens Alfred's update dialog) · p gallery page",
     "details:  l/→/Enter in · h/←/Esc out · J/K next/previous section",
@@ -763,18 +830,41 @@ fn on_key(app: &mut App, k: KeyEvent) -> bool {
             if k.code == KeyCode::Char('y')
                 && let Some(w) = app.current().cloned()
             {
-                done(app, workflow::trash(&w).map(|_| format!("moved '{}' to the Trash", w.name)));
+                match workflow::trash(&w) {
+                    Ok(_) => done(app, Ok(format!("moved '{}' to the Trash", w.name))),
+                    Err(_) => app.mode = Mode::ConfirmPermanent,
+                }
             }
         }
-        Mode::Search => match k.code {
-            KeyCode::Enter | KeyCode::Esc => app.load_slots(),
-            KeyCode::Backspace => {
+        Mode::ConfirmPermanent => {
+            if k.code == KeyCode::Char('y')
+                && let Some(w) = app.current().cloned()
+            {
+                done(app, workflow::remove_permanent(&w).map(|_| format!("permanently deleted '{}'", w.name)));
+            }
+        }
+        Mode::Search => match (k.code, k.modifiers) {
+            (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
+                let q = app.filter.trim().to_string();
+                if q.is_empty() {
+                    app.ai_err = Some("type something first, then Ctrl-S".into());
+                } else {
+                    app.ai_query = Some(q);
+                    app.ai_busy = true;
+                    app.ai_err = None;
+                }
+                app.mode = Mode::Search;
+            }
+            (KeyCode::Enter | KeyCode::Esc, _) => app.load_slots(),
+            (KeyCode::Backspace, _) => {
                 app.filter.pop();
+                app.ai_active = false;
                 app.list.select(Some(0));
                 app.mode = Mode::Search;
             }
-            KeyCode::Char(c) => {
+            (KeyCode::Char(c), _) => {
                 app.filter.push(c);
+                app.ai_active = false;
                 app.list.select(Some(0));
                 app.mode = Mode::Search;
             }
@@ -802,8 +892,8 @@ fn on_key(app: &mut App, k: KeyEvent) -> bool {
                     app.mode = Mode::Prompt { ask, ed, recording: true };
                 }
                 (KeyCode::Enter, _) => {
-                    let Some(w) = app.current().cloned() else { return true };
                     let t = ed.text().trim().to_string();
+                    let Some(w) = app.current().cloned() else { return true };
                     let r = match &ask {
                         Ask::RunArg { trigger } => alfred::run_trigger(trigger, w.id(), Some(t.as_str()).filter(|s| !s.is_empty()))
                             .map(|_| format!("ran {trigger}")),
@@ -912,6 +1002,8 @@ fn on_key(app: &mut App, k: KeyEvent) -> bool {
                 (_, KeyCode::Char('?')) => app.mode = Mode::Help,
                 (_, KeyCode::Char('/')) => {
                     app.filter.clear();
+                    app.ai_active = false;
+                    app.ai_err = None;
                     app.pane = Pane::List;
                     app.mode = Mode::Search;
                 }
@@ -931,7 +1023,20 @@ fn on_key(app: &mut App, k: KeyEvent) -> bool {
                     let _ = std::process::Command::new("open").arg(&w.path).status();
                     app.status = "opened the folder in Finder".into();
                 }
-                (_, KeyCode::Char('X')) => app.mode = Mode::ConfirmTrash,
+                (_, KeyCode::Char('L')) => match workflow::log_path(&w) {
+                    Some(p) => app.tail_log = Some(p),
+                    None => match workflow::inject_debug(&w) {
+                        Ok((p, wrapped, skipped)) => {
+                            app.status = format!("wrapped {wrapped} script object(s) ({skipped} skipped) to log; trigger it now");
+                            app.tail_log = Some(p);
+                        }
+                        Err(e) => app.status = format!("error: {e:#}"),
+                    },
+                },
+                (_, KeyCode::Char('X')) => {
+                    app.mode =
+                        if workflow::trash_likely_unsupported(&w) { Mode::ConfirmPermanent } else { Mode::ConfirmTrash };
+                }
                 (_, KeyCode::Char('U')) => {
                     app.status = match app.update_for(&w) {
                         Some(s) => match gallery::update(&s) {
@@ -962,7 +1067,10 @@ fn on_key(app: &mut App, k: KeyEvent) -> bool {
                     app.list.select(Some(0));
                     app.load_slots();
                 }
-                (Pane::List, KeyCode::Esc) => app.filter.clear(),
+                (Pane::List, KeyCode::Esc) => {
+                    app.filter.clear();
+                    app.ai_active = false;
+                }
                 (Pane::Detail, KeyCode::Char('m')) => app.reveal = !app.reveal,
                 (Pane::Detail, KeyCode::Enter | KeyCode::Char('e')) => match app.item() {
                     Some(Item::Keyword(i)) => {
@@ -1067,6 +1175,30 @@ fn event_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             app.gallery = gallery::load().ok();
             app.reload();
             app.status = "back from updates".into();
+        }
+        if let Some(log) = app.tail_log.take() {
+            ratatui::restore();
+            println!("tailing {} (Ctrl-C to stop)", log.display());
+            let _ = std::process::Command::new("tail").args(["-f", "-n", "200"]).arg(&log).status();
+            *term = ratatui::init();
+            app.status = "back from log".into();
+        }
+        if let Some(q) = app.ai_query.take() {
+            term.draw(|f| draw(f, app))?; // show the "asking aichat…" status before the blocking call
+            match ai::search(&q, &app.all) {
+                Ok(hits) => {
+                    app.ai_hits = hits;
+                    app.ai_active = true;
+                    app.ai_err = None;
+                }
+                Err(e) => {
+                    app.ai_err = Some(format!("{e:#}"));
+                    app.ai_active = false;
+                }
+            }
+            app.ai_busy = false;
+            app.list.select(Some(0));
+            app.load_slots();
         }
     }
 }

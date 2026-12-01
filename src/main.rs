@@ -1,3 +1,4 @@
+mod ai;
 mod alfred;
 mod gallery;
 mod hotkey;
@@ -74,7 +75,12 @@ enum Cmd {
     },
     /// Open Alfred with a query
     #[command(visible_alias = "s")]
-    Search { query: Vec<String> },
+    Search {
+        query: Vec<String>,
+        /// Ask `aichat` instead of opening Alfred
+        #[arg(long, visible_alias = "ai")]
+        aichat: bool,
+    },
     /// Show Alfred's action panel for files, URLs or text
     Action {
         #[arg(required = true)]
@@ -107,6 +113,14 @@ enum Cmd {
         workflow: String,
         #[arg(long)]
         edit: bool,
+    },
+    /// Tail a workflow's debug log (~/Library/Caches/.../Workflow Data/<id>);
+    /// if it has none yet, wraps its scripts to write one, then tails that
+    Debug {
+        workflow: String,
+        /// Undo a previous wrap and restore the original scripts
+        #[arg(long)]
+        uninject: bool,
     },
     /// Manage workflow variables / user configuration
     #[command(subcommand)]
@@ -145,6 +159,10 @@ enum Cmd {
         workflow: String,
         #[arg(short, long)]
         yes: bool,
+        /// Delete without Trash (no undo) — for when Trash can't move it
+        /// (e.g. Dropbox/iCloud-synced Alfred preferences)
+        #[arg(long)]
+        permanent: bool,
     },
     /// Switch Alfred theme
     Theme { name: String },
@@ -388,7 +406,7 @@ fn run(cli: Cli) -> Result<()> {
                     if !w.is_empty()
                         && !t.is_empty()
                         && !all.iter().any(|x| x.triggers.iter().any(|tr| tr.id == trigger))
-                        && resolve(&all, w).is_ok() =>
+                        && workflow::resolve_quiet(&all, w).is_ok() =>
                 {
                     (Some(w.to_string()), t.to_string())
                 }
@@ -421,7 +439,16 @@ fn run(cli: Cli) -> Result<()> {
             }
             alfred::run_trigger(&trig, w.id(), arg.as_deref())?;
         }
-        Cmd::Search { query } => alfred::search(&query.join(" "))?,
+        Cmd::Search { query, aichat } => {
+            let q = query.join(" ");
+            if aichat {
+                if !Command::new("aichat").arg(&q).status()?.success() {
+                    bail!("aichat failed");
+                }
+            } else {
+                alfred::search(&q)?;
+            }
+        }
         Cmd::Action { items, as_type } => {
             let items: Vec<String> = items
                 .into_iter()
@@ -468,6 +495,30 @@ fn run(cli: Cli) -> Result<()> {
             if !status.success() {
                 bail!("open failed");
             }
+        }
+        Cmd::Debug { workflow, uninject } => {
+            let all = load_all()?;
+            let w = resolve(&all, &workflow)?;
+            if uninject {
+                workflow::uninject_debug(w)?;
+                println!("restored '{}''s original scripts", w.name);
+                return Ok(());
+            }
+            let log = match workflow::log_path(w) {
+                Some(p) => p,
+                None => {
+                    let (p, wrapped, skipped) = workflow::inject_debug(w)?;
+                    let skip_note = if skipped > 0 { format!(", {skipped} skipped (not plain shell)") } else { String::new() };
+                    eprintln!(
+                        "'{}' had no debug log; wrapped {wrapped} script object(s){skip_note} to log to it \
+                         (undo with `alf debug --uninject {workflow}`) — trigger the workflow now",
+                        w.name
+                    );
+                    p
+                }
+            };
+            eprintln!("tailing {} (Ctrl-C to stop)", log.display());
+            Command::new("tail").args(["-f", "-n", "200"]).arg(&log).status()?;
         }
         Cmd::Var(v) => var(v)?,
         Cmd::Hotkey(h) => hotkey_cmd(h)?,
@@ -541,10 +592,24 @@ fn run(cli: Cli) -> Result<()> {
             }
             println!("Opened in Alfred — confirm the import there.");
         }
-        Cmd::Remove { workflow, yes } => {
+        Cmd::Remove { workflow, yes, permanent } => {
             let all = load_all()?;
             // Skipping the prompt demands an exact match so a substring can't trash the wrong workflow.
             let w = if yes { workflow::resolve_exact(&all, &workflow)? } else { resolve(&all, &workflow)? };
+            if permanent {
+                if !yes
+                    && !confirm(&format!(
+                        "Permanently delete '{}' ({})? This cannot be undone.",
+                        w.name,
+                        w.path.display()
+                    ))?
+                {
+                    bail!("aborted");
+                }
+                workflow::remove_permanent(w)?;
+                println!("Permanently deleted '{}'.", w.name);
+                return Ok(());
+            }
             if !yes && !confirm(&format!("Move '{}' ({}) to Trash?", w.name, w.path.display()))? {
                 bail!("aborted");
             }
